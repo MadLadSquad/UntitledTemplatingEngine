@@ -3,11 +3,11 @@
 
 #ifdef UTTE_CUSTOM_STRING
     #ifdef UTTE_CUSTOM_STRING_INCLUDE
-		#include UTTE_CUSTOM_STRING_INCLUDE
-		typedef UTTE_CUSTOM_STRING utte_string;
-	#else
-		#error UTTE_CUSTOM_STRING defined but UTTE_CUSTOM_STRING_INCLUDE not defined, it is needed to include the necessary headers for the string, and should contain the name of the header wrapped in ""
-	#endif
+        #include UTTE_CUSTOM_STRING_INCLUDE
+        typedef UTTE_CUSTOM_STRING utte_string;
+    #else
+        #error UTTE_CUSTOM_STRING defined but UTTE_CUSTOM_STRING_INCLUDE not defined, it is needed to include the necessary headers for the string, and should contain the name of the header wrapped in ""
+    #endif
 #else
     #include <string>
     typedef std::string utte_string;
@@ -15,12 +15,12 @@
 
 #ifdef UTTE_CUSTOM_MAP
     #ifdef UTTE_CUSTOM_MAP_INCLUDE
-		#include UTTE_CUSTOM_MAP_INCLUDE
+        #include UTTE_CUSTOM_MAP_INCLUDE
         template<typename T, typename T2>
         using utte_map = UTTE_CUSTOM_MAP<T, T2>;
-	#else
-		#error UTTE_CUSTOM_MAP defined but UTTE_CUSTOM_MAP_INCLUDE not defined, it is needed to include the necessary headers for the string, and should contain the name of the header wrapped in ""
-	#endif
+    #else
+        #error UTTE_CUSTOM_MAP defined but UTTE_CUSTOM_MAP_INCLUDE not defined, it is needed to include the necessary headers for the map, and should contain the name of the header wrapped in ""
+    #endif
 #else
     #include <map>
     template<typename T, typename T2>
@@ -74,6 +74,21 @@ namespace UTTE
         static Variable funcDict(std::vector<Variable>& args, Generator* generator) noexcept;
 
         /**
+         * @brief Evaluates a branch selected by a control-flow function. Use it from custom control-flow functions so
+         * they behave like if/switch/cond.
+         * @param generator - The generator the calling function was invoked with. A FUNCTION body renders in a child
+         * scope of it
+         * @param branch - The selected argument. A deferred {{ func ... }} body (FUNCTION) is rendered now, so an
+         * untaken branch is never rendered. Any other value was already evaluated by the parser while it cut the
+         * arguments, and is returned as-is
+         * @return The branch's value, or an error status if rendering it failed. A body that consists of a single
+         * array, map or function expression padded by whitespace returns that typed value instead of its text
+         */
+        static Variable evaluateBranch(Generator* generator, const Variable& branch) noexcept;
+        // Same as above, but moves an already-evaluated value out of `branch` instead of copying it
+        static Variable evaluateBranch(Generator* generator, Variable&& branch) noexcept;
+
+        /**
          * @brief Given a const reference to a variable, converts it to an array
          * @param variable - The reference in question
          * @return A pointer to an std::vector<utte_string>. If the type does not match or the address is nullptr will
@@ -89,7 +104,11 @@ namespace UTTE
          */
         static utte_map<utte_string, utte_string>* getMap(const Variable& variable) noexcept;
 
-        // Returns a bool given a boolean value as a string
+        // Returns a bool given a boolean value as a string. False is exactly an empty string, "0", or "false" in any
+        // letter case; every other string is true (so "0.5", "007" and "no" are all true)
         static bool getBooleanV(const utte_string& str) noexcept;
+    private:
+        // Renders a deferred body in a child scope of `generator`, for evaluateBranch
+        static Variable renderBranchBody(Generator* generator, const utte_string& body) noexcept;
     };
 }

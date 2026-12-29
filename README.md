@@ -83,12 +83,12 @@ Additionally, we wanted to add a static site generator mode to the
 [UVKBuildTool](https://github.com/MadLadSquad/UVKBuildTool), for which, we needed more advanced templates.
 
 ## Size and performance
-The parser, including its header file and the whole C++ API is around 340 SLoC. The standard library is around 360 SLoC,
-while the C API is around 220 SLoC
+The parser, including its header files and the whole C++ API is around 650 SLoC. The standard library is around 400 SLoC,
+while the C API is around 400 SLoC
 
-Given that this library provides a language interpreter, the parser may be a bit slower than other dumb implementations.
-However, given that the parser is really simple and does all the parsing in 1 pass, it's safe to say that it's quite
-performat for what it provides.
+The parser is simple and renders a template in a single front-to-back pass, so rendering time grows linearly with the
+size of the template. The loaded template is never modified, so it can be rendered again, for example after changing a
+variable, without being reloaded.
 
 Additionally, we offer the option to replace `std::string` and `std::map` with other custom implementations, which may
 lead to massive performance gains.

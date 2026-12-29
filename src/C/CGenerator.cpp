@@ -1,73 +1,206 @@
 #include "CGenerator.h"
 #include "../Generator.hpp"
+#include <cstdlib>
+#include <cstring>
+#include <cstdint>
 
-#define cast(x) ((UTTE::Generator*)(x))
+static UTTE::Generator* toGenerator(UTTE_CGenerator* generator) noexcept
+{
+    return reinterpret_cast<UTTE::Generator*>(generator);
+}
+
+static UTTE_CGenerator* toCGenerator(UTTE::Generator* generator) noexcept
+{
+    return reinterpret_cast<UTTE_CGenerator*>(generator);
+}
+
+static UTTE::Function* toFunction(UTTE_CFunctionHandle* handle) noexcept
+{
+    return reinterpret_cast<UTTE::Function*>(handle);
+}
+
+static UTTE_CFunctionHandle* toHandle(const UTTE::Function* function) noexcept
+{
+    return reinterpret_cast<UTTE_CFunctionHandle*>(const_cast<UTTE::Function*>(function));
+}
 
 // Since the geniuses who standardise C think it's a good idea to add this in 2023
-char* UTTE_strdup(const char* str)
+static char* UTTE_strdup(const char* str, const size_t len) noexcept
 {
-    const auto len = strlen(str) + 1;
-
-    // + 1 for the null terminator
-    const auto buffer = static_cast<char*>(malloc(len));
+    const auto buffer = static_cast<char*>(malloc(len + 1));
     if (buffer)
+    {
         memcpy(buffer, str, len);
+        buffer[len] = '\0';
+    }
     return buffer;
 }
 
-// Copies a value into a fresh heap buffer of exactly its byte length. Unlike UTTE_strdup this does not stop at the
-// first '\0', so it is safe for the raw-byte pointer payloads that back arrays/maps (whose bytes commonly contain
-// embedded zeros).
-static char* UTTE_dupValueBytes(const utte_string& value)
+static char* UTTE_strdup(const utte_string& str) noexcept
 {
-    const auto size = value.size();
-    const auto buffer = static_cast<char*>(malloc(size));
-    if (buffer)
-        memcpy(buffer, value.data(), size);
-    return buffer;
+    return UTTE_strdup(str.data(), str.size());
 }
 
-// Reconstructs a C++ Variable from a UTTE_CVariable crossing the C boundary. ARRAY/MAP values are a raw
-// sizeof(intptr_t)-byte encoded pointer that may contain embedded '\0', so they are taken by explicit length; every
-// other value is an ordinary NUL-terminated C string. This is what stops encoded array/map pointers from being silently
-// truncated by the implicit std::string(const char*) constructor.
-static UTTE::Variable UTTE_toVariable(const UTTE_CVariable& var)
+static bool isHandleType(const UTTE_VariableTypeHint type) noexcept
+{
+    return type == UTTE_VARIABLE_TYPE_HINT_ARRAY || type == UTTE_VARIABLE_TYPE_HINT_MAP;
+}
+
+// Array/map handles cross the C boundary as fixed-width hexadecimal text instead of the raw pointer bytes the C++ side
+// uses, so every C-side value is an ordinary NUL-terminated string: strlen/strdup are safe on all of them, and a
+// malformed handle is detectable instead of being read past its end
+static constexpr size_t hexHandleLength = sizeof(std::intptr_t) * 2;
+
+static utte_string toHex(const std::intptr_t value) noexcept
+{
+    auto bits = static_cast<std::uintptr_t>(value);
+    utte_string out(hexHandleLength, '0');
+    for (size_t i = hexHandleLength; i-- > 0; bits >>= 4)
+        out[i] = "0123456789abcdef"[bits & 0xF];
+    return out;
+}
+
+static std::intptr_t fromHex(const char* str) noexcept
+{
+    if (str == nullptr)
+        return 0;
+
+    std::uintptr_t bits = 0;
+    // Stops at the first non-digit, which includes the terminator, so a short string is never read past its end
+    for (size_t i = 0; i < hexHandleLength; i++)
+    {
+        const char c = str[i];
+        std::uintptr_t digit;
+        if (c >= '0' && c <= '9')
+            digit = static_cast<std::uintptr_t>(c - '0');
+        else if (c >= 'a' && c <= 'f')
+            digit = static_cast<std::uintptr_t>(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F')
+            digit = static_cast<std::uintptr_t>(c - 'A' + 10);
+        else
+            return 0;
+        bits = (bits << 4) | digit;
+    }
+    return str[hexHandleLength] == '\0' ? static_cast<std::intptr_t>(bits) : 0;
+}
+
+// Reconstructs a C++ Variable from a UTTE_CVariable crossing the C boundary, turning a hexadecimal array/map handle
+// back into the C++ encoding
+static UTTE::Variable UTTE_toVariable(const UTTE_CVariable& var) noexcept
 {
     UTTE::Variable out;
     out.type = var.type;
     out.status = var.status;
-    if (var.value != nullptr)
-    {
-        if (var.type == UTTE_VARIABLE_TYPE_HINT_ARRAY || var.type == UTTE_VARIABLE_TYPE_HINT_MAP)
-            out.value.assign(var.value, sizeof(intptr_t));
-        else
-            out.value.assign(var.value);
-    }
+    if (isHandleType(var.type))
+        out.value = UTTE::Generator::encodePointer(fromHex(var.value));
+    else if (var.value != nullptr)
+        out.value.assign(var.value);
     return out;
 }
 
-UTTE_CGenerator* UTTE_CGenerator_allocate()
+// The C form of a C++ value's text: handles become hexadecimal
+static utte_string UTTE_toCText(const UTTE::Variable& var) noexcept
 {
-    return new UTTE::Generator;
+    return isHandleType(var.type) ? toHex(UTTE::Generator::decodePointer(var.value)) : var.value;
+}
+
+// A C++ value as a heap-allocated UTTE_CVariable owned by the caller
+static UTTE_CVariable UTTE_toHeapCVariable(const UTTE::Variable& var) noexcept
+{
+    return { .value = UTTE_strdup(UTTE_toCText(var)), .type = var.type, .bDeallocate = true, .status = var.status };
+}
+
+// Adapts a C callback to the C++ calling convention. Shared by pushFunction, setFunction and modify. A NULL callback
+// becomes an empty std::function, which the parser treats as an unregistered name
+static std::function<UTTE::Func> UTTE_wrapCallback(const UTTE_CFunctionCallback callback) noexcept
+{
+    if (callback == nullptr)
+        return {};
+
+    return [callback](std::vector<UTTE::Variable>& args, UTTE::Generator* gen) -> UTTE::Variable
+    {
+        std::vector<UTTE_CVariable> cvars;
+        cvars.reserve(args.size());
+
+        // Storage for the hexadecimal text of handle arguments. Reserved up front so it never reallocates: the C
+        // values point into these strings
+        std::vector<utte_string> handles;
+        handles.reserve(args.size());
+
+        for (auto& a : args)
+        {
+            const char* value = a.value.c_str();
+            if (isHandleType(a.type))
+                value = handles.emplace_back(UTTE_toCText(a)).c_str();
+            cvars.push_back({ .value = value, .type = a.type, .bDeallocate = false, .status = a.status });
+        }
+        const auto result = callback(cvars.data(), cvars.size(), toCGenerator(gen));
+
+        UTTE::Variable ret = UTTE_toVariable(result);
+
+        // Since non-string-literals will need heap allocation to be added to UTTE_CVariable safely, we can deallocate
+        // them here if the user informs us using this boolean
+        UTTE_CGenerator_tryFreeCVariable(&result);
+        return ret;
+    };
+}
+
+UTTE_CGenerator* UTTE_CGenerator_allocate(void)
+{
+    return toCGenerator(new UTTE::Generator);
+}
+
+UTTE_CGenerator* UTTE_CGenerator_allocateChild(UTTE_CGenerator* parent)
+{
+    return toCGenerator(new UTTE::Generator(toGenerator(parent)));
 }
 
 UTTE_InitialisationResult UTTE_CGenerator_loadFromFile(UTTE_CGenerator* generator, const char* location)
 {
-    return cast(generator)->loadFromFile(location);
+    if (location == nullptr)
+    {
+        toGenerator(generator)->loadFromString({});
+        return UTTE_INITIALISATION_RESULT_INVALID_ARGUMENT;
+    }
+    return toGenerator(generator)->loadFromFile(location);
 }
 
 UTTE_InitialisationResult UTTE_CGenerator_loadFromString(UTTE_CGenerator* generator, const char* str)
 {
-    return cast(generator)->loadFromString(str);
+    if (str == nullptr)
+    {
+        toGenerator(generator)->loadFromString({});
+        return UTTE_INITIALISATION_RESULT_INVALID_ARGUMENT;
+    }
+    return toGenerator(generator)->loadFromString(str);
 }
 
 UTTE_CParseResult UTTE_CGenerator_parse(UTTE_CGenerator* generator)
 {
-    const auto tmp = cast(generator)->parse();
+    const auto tmp = toGenerator(generator)->parse();
 
-    // tmp.result->c_str() is safe to call since this is simply a pointer to the internal data. Our data is on the heap
-    // in the C API anyway so no issues
-    return { .status = tmp.status, .result = tmp.result->c_str() };
+    // tmp.result points at the generator's own output buffer, which outlives this call
+    return { .status = tmp.status, .result = tmp.result->c_str(), .length = tmp.result->size() };
+}
+
+void UTTE_CGenerator_setStrict(UTTE_CGenerator* generator, const bool bStrict)
+{
+    toGenerator(generator)->setStrict(bStrict);
+}
+
+bool UTTE_CGenerator_isStrict(UTTE_CGenerator* generator)
+{
+    return toGenerator(generator)->isStrict();
+}
+
+void UTTE_CGenerator_setMaxDepth(UTTE_CGenerator* generator, const size_t depth)
+{
+    toGenerator(generator)->setMaxDepth(depth);
+}
+
+size_t UTTE_CGenerator_getMaxDepth(UTTE_CGenerator* generator)
+{
+    return toGenerator(generator)->getMaxDepth();
 }
 
 UTTE_CFunctionHandle* UTTE_CGenerator_pushVariable(UTTE_CGenerator* generator, const UTTE_CVariable var, const char* name)
@@ -79,40 +212,33 @@ UTTE_CFunctionHandle* UTTE_CGenerator_pushVariable(UTTE_CGenerator* generator, c
         return nullptr;
     }
 
-    auto& func = cast(generator)->pushVariable(UTTE_toVariable(var), name);
+    auto& func = toGenerator(generator)->pushVariable(UTTE_toVariable(var), name);
     UTTE_CGenerator_tryFreeCVariable(&var);
-    return &func;
+    return toHandle(&func);
 }
 
 UTTE_CFunctionHandle* UTTE_CGenerator_pushFunction(UTTE_CGenerator* generator, const UTTE_CFunction f)
 {
-    // A NULL name cannot become a registry key (and there is nothing to deallocate for it)
-    if (f.name == nullptr)
+    // A NULL name cannot become a registry key, and a NULL callback could never be called
+    if (f.name == nullptr || f.function == nullptr)
+    {
+        if (f.bDeallocate)
+            free(const_cast<char*>(f.name));
         return nullptr;
+    }
 
-    auto& func = cast(generator)->pushFunction({ .name = f.name, .function = [f](const std::vector<UTTE::Variable>& args, UTTE::Generator* gen) -> UTTE::Variable {
-        std::vector<UTTE_CVariable> cvars;
-        cvars.reserve(args.size());
-
-        for (auto& a : args)
-            cvars.push_back({ .value = a.value.c_str(), .type = a.type });
-        const auto result = f.function(cvars.data(), cvars.size(), static_cast<UTTE_CGenerator*>(gen));
-
-        UTTE::Variable ret = UTTE_toVariable(result);
-
-        // Since non-string-literals will need heap allocation to be added to UTTE_CVariable safely, we can deallocate
-        // them here if the user informs us using this boolean
-        UTTE_CGenerator_tryFreeCVariable(&result);
-        return ret;
-    } });
+    auto& func = toGenerator(generator)->pushFunction({ .name = f.name, .function = UTTE_wrapCallback(f.function), ._internalOwner = nullptr });
 
     if (f.bDeallocate)
         free(const_cast<char*>(f.name));
-    return &func;
+    return toHandle(&func);
 }
 
 bool UTTE_CGenerator_setVariable(UTTE_CGenerator* generator, const char* name, const UTTE_CVariable* variable)
 {
+    if (variable == nullptr)
+        return false;
+
     // A NULL name can never match a registry entry. Still honour bDeallocate so the mistake doesn't also leak the value
     if (name == nullptr)
     {
@@ -120,131 +246,120 @@ bool UTTE_CGenerator_setVariable(UTTE_CGenerator* generator, const char* name, c
         return false;
     }
 
-    const auto result = cast(generator)->setVariable(name, UTTE_toVariable(*variable));
+    const auto result = toGenerator(generator)->setVariable(name, UTTE_toVariable(*variable));
     UTTE_CGenerator_tryFreeCVariable(variable);
     return result;
 }
 
 bool UTTE_CGenerator_setFunction(UTTE_CGenerator* generator, const char* name, UTTE_CFunctionCallback event)
 {
-    // A NULL name can never match a registry entry
-    if (name == nullptr)
+    if (name == nullptr || event == nullptr)
         return false;
 
-    return cast(generator)->setFunction(name, [event](std::vector<UTTE::Variable>& args, UTTE::Generator* gen) -> UTTE::Variable
-    {
-        std::vector<UTTE_CVariable> cvars;
-        cvars.reserve(args.size());
-
-        for (auto& a : args)
-            cvars.push_back({ .value = a.value.c_str(), .type = a.type });
-        const auto result = event(cvars.data(), cvars.size(), static_cast<UTTE_CGenerator*>(gen));
-
-        UTTE::Variable ret = UTTE_toVariable(result);
-
-        // Since non-string-literals will need heap allocation to be added to UTTE_CVariable safely, we can deallocate
-        // them here if the user informs us using this boolean
-        UTTE_CGenerator_tryFreeCVariable(&result);
-        return ret;
-    });
+    return toGenerator(generator)->setFunction(name, UTTE_wrapCallback(event));
 }
 
-UTTE_CVariable UTTE_CGenerator_makeArray(UTTE_CGenerator* generator, char** arr, size_t size)
+UTTE_CFunctionHandle* UTTE_CGenerator_findFunction(UTTE_CGenerator* generator, const char* name)
 {
-    auto& vector = cast(generator)->requestArrayWithGC();
+    if (name == nullptr)
+        return nullptr;
+    return toHandle(toGenerator(generator)->findFunction(name));
+}
+
+UTTE_CVariable UTTE_CGenerator_makeArray(UTTE_CGenerator* generator, char** arr, const size_t size)
+{
+    if (arr == nullptr && size > 0)
+        return { .value = nullptr, .type = UTTE_VARIABLE_TYPE_HINT_ARRAY, .bDeallocate = false, .status = UTTE_PARSE_STATUS_INVALID_VALUE };
+
+    auto& vector = toGenerator(generator)->requestArrayWithGC();
     vector.reserve(size);
 
     for (size_t i = 0; i < size; i++)
-        vector.emplace_back(arr[i]);
+        vector.emplace_back(arr[i] != nullptr ? arr[i] : "");
 
-    const auto variable = UTTE::Generator::makeArray(vector);
-    // The encoded pointer is raw bytes (may contain '\0'), so copy by length — UTTE_strdup would truncate it.
-    return { .value = UTTE_dupValueBytes(variable.value), .type = variable.type, .bDeallocate = true };
+    return UTTE_toHeapCVariable(UTTE::Generator::makeArray(vector));
 }
 
-
-UTTE_CVariable UTTE_CGenerator_makeMap(UTTE_CGenerator* generator, UTTE_CPair* map, size_t size)
+UTTE_CVariable UTTE_CGenerator_makeMap(UTTE_CGenerator* generator, UTTE_CPair* map, const size_t size)
 {
-    auto& dict = cast(generator)->requestMapWithGC();
+    if (map == nullptr && size > 0)
+        return { .value = nullptr, .type = UTTE_VARIABLE_TYPE_HINT_MAP, .bDeallocate = false, .status = UTTE_PARSE_STATUS_INVALID_VALUE };
+
+    auto& dict = toGenerator(generator)->requestMapWithGC();
 
     for (size_t i = 0; i < size; i++)
-        dict.insert({ map[i].key, map[i].val });
+        dict.insert({ map[i].key != nullptr ? map[i].key : "", map[i].val != nullptr ? map[i].val : "" });
 
-    const auto variable = UTTE::Generator::makeMap(dict);
-    // The encoded pointer is raw bytes (may contain '\0'), so copy by length — UTTE_strdup would truncate it.
-    return { .value = UTTE_dupValueBytes(variable.value), .type = variable.type, .bDeallocate = true };
+    return UTTE_toHeapCVariable(UTTE::Generator::makeMap(dict));
 }
 
-char* UTTE_CGenerator_encodePointer(intptr_t value)
+char* UTTE_CGenerator_encodePointer(const intptr_t value)
 {
-    // Mirrors UTTE::Generator::encodePointer, then copies the raw bytes into a caller-owned heap buffer following the
-    // same ownership convention as makeArray/makeMap (free() it, or hand it to a UTTE_CVariable with bDeallocate=true).
-    return UTTE_dupValueBytes(UTTE::Generator::encodePointer(value));
+    // Same ownership convention as makeArray/makeMap (free() it, or hand it to a UTTE_CVariable with bDeallocate=true)
+    return UTTE_strdup(toHex(value));
 }
 
 void UTTE_CGenerator_free(UTTE_CGenerator* generator)
 {
-    delete static_cast<UTTE::Generator*>(generator);
+    delete toGenerator(generator);
 }
 
 void UTTE_CGenerator_tryFreeCVariable(const UTTE_CVariable* var)
 {
-    if (var->bDeallocate)
+    if (var != nullptr && var->bDeallocate)
         free(const_cast<char*>(var->value));
 }
 
-void UTTE_CGenerator_modify(UTTE_CFunctionHandle* handle, UTTE_CFunction function)
+bool UTTE_CGenerator_modify(UTTE_CFunctionHandle* handle, const UTTE_CFunction function)
 {
-    auto* f = static_cast<UTTE::Function*>(handle);
-    f->function = [function](const std::vector<UTTE::Variable>& args, UTTE::Generator* gen) -> UTTE::Variable
-    {
-        std::vector<UTTE_CVariable> cvars;
-        cvars.reserve(args.size());
+    auto* f = toFunction(handle);
 
-        for (auto& a : args)
-            cvars.push_back({ .value = a.value.c_str(), .type = a.type });
-        const auto result = function.function(cvars.data(), cvars.size(), static_cast<UTTE_CGenerator*>(gen));
+    // Rename first, so a failed rename leaves the function untouched. A rename must go through the owning generator's
+    // registry, because the name is the registry's key. renameFunction re-keys the entry without moving it, so this
+    // handle stays valid afterwards. A function that was never pushed through a generator (no owner) cannot be renamed
+    bool bSuccess = f != nullptr;
+    if (bSuccess && function.name != nullptr && function.name[0] != '\0')
+        bSuccess = f->_internalOwner != nullptr && f->_internalOwner->renameFunction(*f, function.name);
 
-        UTTE::Variable ret = UTTE_toVariable(result);
-
-        // Since non-string-literals will need heap allocation to be added to UTTE_CVariable safely, we can deallocate
-        // them here if the user informs us using this boolean
-        UTTE_CGenerator_tryFreeCVariable(&result);
-        return ret;
-    };
-    // If given a NULL or empty name, don't change the name. A rename must go through the owning generator's
-    // registry — the name is the registry's hash key, so it cannot be assigned in place. renameFunction rehashes the
-    // entry without moving it, so this handle stays valid afterwards. A function that was never pushed through a
-    // generator (no owner) cannot be renamed.
-    if (function.name != nullptr && function.name[0] != '\0' && f->_internalOwner != nullptr)
-        f->_internalOwner->renameFunction(*f, function.name);
+    if (bSuccess && function.function != nullptr)
+        f->function = UTTE_wrapCallback(function.function);
 
     // Deallocate the name if needed
     if (function.bDeallocate)
         free(const_cast<char*>(function.name));
+    return bSuccess;
 }
 
 const char* UTTE_CGenerator_getName(UTTE_CFunctionHandle* handle)
 {
-    return static_cast<UTTE::Function*>(handle)->name.c_str();
+    return handle != nullptr ? toFunction(handle)->name.c_str() : nullptr;
 }
 
 bool UTTE_CoreFuncs_getBooleanV(const char* str)
 {
-    return UTTE::CoreFuncs::getBooleanV(str);
+    return str != nullptr && UTTE::CoreFuncs::getBooleanV(str);
 }
 
 intptr_t UTTE_CoreFuncs_decodePointer(const char* value)
 {
-    if (value == nullptr)
-        return 0;
-    // The C boundary carries no length, but an encoded value is always exactly sizeof(intptr_t) bytes, so rebuild a
-    // length-correct string and defer to the C++ decoder (which also range-checks the size and returns 0 on mismatch).
-    return UTTE::Generator::decodePointer(utte_string(value, sizeof(intptr_t)));
+    return fromHex(value);
+}
+
+UTTE_CVariable UTTE_CoreFuncs_evaluateBranch(UTTE_CGenerator* generator, const UTTE_CVariable* branch)
+{
+    if (branch == nullptr)
+        return { .value = nullptr, .type = UTTE_VARIABLE_TYPE_HINT_NORMAL, .bDeallocate = false, .status = UTTE_PARSE_STATUS_INVALID_VALUE };
+    return UTTE_toHeapCVariable(UTTE::CoreFuncs::evaluateBranch(toGenerator(generator), UTTE_toVariable(*branch)));
 }
 
 char** UTTE_CoreFuncs_getArray(const UTTE_CVariable* variable, size_t* size)
 {
+    if (size == nullptr)
+        return nullptr;
+    *size = 0;
+    if (variable == nullptr)
+        return nullptr;
+
     const auto* arr = UTTE::CoreFuncs::getArray(UTTE_toVariable(*variable));
     if (arr == nullptr)
         return nullptr;
@@ -257,7 +372,7 @@ char** UTTE_CoreFuncs_getArray(const UTTE_CVariable* variable, size_t* size)
 
     for (size_t i = 0; i < arr->size(); i++)
     {
-        result[i] = UTTE_strdup((*arr)[i].c_str());
+        result[i] = UTTE_strdup((*arr)[i]);
         if (result[i] == nullptr)
         {
             // Roll back the elements duplicated so far so an allocation failure doesn't leak
@@ -271,6 +386,12 @@ char** UTTE_CoreFuncs_getArray(const UTTE_CVariable* variable, size_t* size)
 
 UTTE_CPair* UTTE_CoreFuncs_getMap(const UTTE_CVariable* variable, size_t* size)
 {
+    if (size == nullptr)
+        return nullptr;
+    *size = 0;
+    if (variable == nullptr)
+        return nullptr;
+
     auto* map = UTTE::CoreFuncs::getMap(UTTE_toVariable(*variable));
     if (map == nullptr)
         return nullptr;
@@ -284,8 +405,8 @@ UTTE_CPair* UTTE_CoreFuncs_getMap(const UTTE_CVariable* variable, size_t* size)
     size_t i = 0;
     for (auto& a : *map)
     {
-        result[i].key = UTTE_strdup(a.first.c_str());
-        result[i].val = UTTE_strdup(a.second.c_str());
+        result[i].key = UTTE_strdup(a.first);
+        result[i].val = UTTE_strdup(a.second);
         if (result[i].key == nullptr || result[i].val == nullptr)
         {
             // Free the partially-filled pair (free(NULL) is a no-op), then roll back the fully duplicated ones so an
@@ -303,6 +424,8 @@ UTTE_CPair* UTTE_CoreFuncs_getMap(const UTTE_CVariable* variable, size_t* size)
 
 void UTTE_CoreFuncs_freeArray(char** array, const size_t size)
 {
+    if (array == nullptr)
+        return;
     for (size_t i = 0; i < size; i++)
         free(array[i]);
     free(array);
@@ -310,6 +433,8 @@ void UTTE_CoreFuncs_freeArray(char** array, const size_t size)
 
 void UTTE_CoreFuncs_freeMap(UTTE_CPair* map, const size_t size)
 {
+    if (map == nullptr)
+        return;
     for (size_t i = 0; i < size; i++)
     {
         free(map[i].val);

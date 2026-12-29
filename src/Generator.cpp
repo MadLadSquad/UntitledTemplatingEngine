@@ -1,66 +1,173 @@
 #include "Generator.hpp"
+#include <cstring>
 #include <fstream>
+#include <utility>
 
 UTTE::Generator::Generator() noexcept
-    : functions
+{
+    installStandardLibrary();
+}
+
+UTTE::Generator::Generator(Generator* parentGenerator) noexcept
+    : parent(parentGenerator)
+{
+    if (parent == nullptr)
+        installStandardLibrary();
+}
+
+UTTE::Generator::Generator(Generator&& other) noexcept
+    : data(std::move(other.data)),
+      output(std::move(other.output)),
+      parent(other.parent),
+      functions(std::move(other.functions)),
+      bStrict(other.bStrict),
+      maxDepth(other.maxDepth),
+      depth(other.depth),
+      pools(std::move(other.pools))
+{
+    other.functions.clear();
+    other.parent = nullptr;
+    adoptFunctions(&other);
+}
+
+UTTE::Generator& UTTE::Generator::operator=(Generator&& other) noexcept
+{
+    if (this == &other)
+        return *this;
+
+    data = std::move(other.data);
+    output = std::move(other.output);
+    parent = other.parent;
+    functions = std::move(other.functions);
+    bStrict = other.bStrict;
+    maxDepth = other.maxDepth;
+    depth = other.depth;
+    pools = std::move(other.pools);
+
+    other.functions.clear();
+    other.parent = nullptr;
+    adoptFunctions(&other);
+    return *this;
+}
+
+void UTTE::Generator::installStandardLibrary() noexcept
+{
+    static constexpr std::pair<const char*, Func*> standardLibrary[]
     {
-        { .name = "func",       .function = CoreFuncs::funcFunc,            ._internalOwner = this      },
-        { .name = "raw",        .function = CoreFuncs::funcRaw,             ._internalOwner = this      },
-        { .name = "comment",    .function = CoreFuncs::funcComment,         ._internalOwner = this      },
-        { .name = "if",         .function = CoreFuncs::funcIf,              ._internalOwner = this      },
-        { .name = "switch",     .function = CoreFuncs::funcSwitch,          ._internalOwner = this      },
-        { .name = "at",         .function = CoreFuncs::funcAt,              ._internalOwner = this      },
-        { .name = "cond",       .function = CoreFuncs::funcCond,            ._internalOwner = this      },
-        { .name = "for",        .function = CoreFuncs::funcFor,             ._internalOwner = this      },
-        { .name = "==",         .function = CoreFuncs::funcBoolEqual,       ._internalOwner = this      },
-        { .name = "!=",         .function = CoreFuncs::funcBoolNotEqual,    ._internalOwner = this      },
-        { .name = "!",          .function = CoreFuncs::funcBoolNot,         ._internalOwner = this      },
-        { .name = "&&",         .function = CoreFuncs::funcBoolAnd,         ._internalOwner = this      },
-        { .name = "||",         .function = CoreFuncs::funcBoolOr,          ._internalOwner = this      },
-        { .name = "list",       .function = CoreFuncs::funcList,            ._internalOwner = this      },
-        { .name = "dict",       .function = CoreFuncs::funcDict,            ._internalOwner = this	},
-    }
-{}
+        { "func",       CoreFuncs::funcFunc         },
+        { "raw",        CoreFuncs::funcRaw          },
+        { "comment",    CoreFuncs::funcComment      },
+        { "if",         CoreFuncs::funcIf           },
+        { "switch",     CoreFuncs::funcSwitch       },
+        { "at",         CoreFuncs::funcAt           },
+        { "cond",       CoreFuncs::funcCond         },
+        { "for",        CoreFuncs::funcFor          },
+        { "==",         CoreFuncs::funcBoolEqual    },
+        { "!=",         CoreFuncs::funcBoolNotEqual },
+        { "!",          CoreFuncs::funcBoolNot      },
+        { "&&",         CoreFuncs::funcBoolAnd      },
+        { "||",         CoreFuncs::funcBoolOr       },
+        { "list",       CoreFuncs::funcList         },
+        { "dict",       CoreFuncs::funcDict         },
+    };
+
+    functions.reserve(std::size(standardLibrary));
+    for (const auto& [name, function] : standardLibrary)
+        functions.try_emplace(name, Function{ .name = name, .function = function, ._internalOwner = this });
+}
+
+void UTTE::Generator::adoptFunctions(const Generator* previous) noexcept
+{
+    for (auto& [name, f] : functions)
+        if (f._internalOwner == previous)
+            f._internalOwner = this;
+}
+
+UTTE::Generator& UTTE::Generator::root() noexcept
+{
+    auto g = this;
+    while (g->parent != nullptr)
+        g = g->parent;
+    return *g;
+}
+
+const UTTE::Generator& UTTE::Generator::root() const noexcept
+{
+    auto g = this;
+    while (g->parent != nullptr)
+        g = g->parent;
+    return *g;
+}
+
+UTTE::Generator::DepthGuard::DepthGuard(Generator& generator) noexcept
+    : depth(generator.root().depth)
+{
+    bWithinLimit = ++depth <= generator.getMaxDepth();
+}
+
+UTTE::Generator::DepthGuard::~DepthGuard() noexcept
+{
+    --depth;
+}
 
 const UTTE::Function* UTTE::Generator::findFunction(const utte_string& name) const noexcept
 {
     // Search this generator's own registry first, then fall through to the parent chain. This gives inner scopes
     // (e.g. a for-loop's iterator variable) precedence over outer ones while still resolving the standard library and
-    // user-pushed values held by the root. Each registry is hashed by name, so a lookup is O(1) per scope instead of
-    // the linear scan the old vector registry required.
+    // user-pushed values held by the root. Each registry is hashed by name, so a lookup is O(1) per scope.
     for (auto g = this; g != nullptr; g = g->parent)
     {
         const auto f = g->functions.find(name);
         if (f != g->functions.end())
-            return &*f;
+            return &f->second;
     }
     return nullptr;
+}
+
+bool UTTE::Generator::isSpecialFunctionName(const utte_string& name) noexcept
+{
+    for (const auto special : specialFunctionNames)
+        if (name == special)
+            return true;
+    return false;
 }
 
 const UTTE::Function* UTTE::Generator::findSpecialFunction(const utte_string& name) const noexcept
 {
-    // The body-preserving special functions live in the root generator's registry, so walk up to it before checking
-    // the name against the specialFunctionNames list.
-    auto root = this;
-    while (root->parent != nullptr)
-        root = root->parent;
+    // The name decides whether an expression gets body-preserving parsing; the lookup itself goes through the normal
+    // scope chain so an override pushed into any scope is the one that runs
+    return isSpecialFunctionName(name) ? findFunction(name) : nullptr;
+}
 
-    for (const auto special : specialFunctionNames)
-    {
-        if (name == special)
-        {
-            const auto f = root->functions.find(name);
-            return f != root->functions.end() ? &*f : nullptr;
-        }
-    }
-    return nullptr;
+void UTTE::Generator::setStrict(const bool bStrictLookup) noexcept
+{
+    root().bStrict = bStrictLookup;
+}
+
+bool UTTE::Generator::isStrict() const noexcept
+{
+    return root().bStrict;
+}
+
+void UTTE::Generator::setMaxDepth(const size_t newMaxDepth) noexcept
+{
+    root().maxDepth = newMaxDepth;
+}
+
+size_t UTTE::Generator::getMaxDepth() const noexcept
+{
+    return root().maxDepth;
 }
 
 UTTE::InitialisationResult UTTE::Generator::loadFromFile(const utte_string& location) noexcept
 {
+    // Every failure path leaves the template empty, so a parse after a failed load cannot render the previous one
+    data.clear();
+
     // Binary mode: text mode on Windows collapses CRLF pairs, so read() returns fewer bytes than the tellg()-based
-    // size and the tail of `data` would be left as NUL padding
-    std::ifstream in(location, std::ios::binary);
+    // size and the tail of `data` would be left as NUL padding. c_str() rather than the string itself, because
+    // std::ifstream only accepts std::string and a custom utte_string need not convert to it
+    std::ifstream in(location.c_str(), std::ios::binary);
     if (!in)
         return UTTE_INITIALISATION_RESULT_INVALID_FILE;
     in.seekg(0, std::ios::end);
@@ -85,88 +192,94 @@ UTTE::InitialisationResult UTTE::Generator::loadFromString(const utte_string& st
     return UTTE_INITIALISATION_RESULT_SUCCESS;
 }
 
-UTTE::Function& UTTE::Generator::pushVariable(const UTTE::Variable& var, const utte_string& name) noexcept
+UTTE::Function& UTTE::Generator::pushVariable(UTTE::Variable var, const utte_string& name) noexcept
 {
     return pushFunction(
         Function
         {
             .name = name,
-            .function = [var](std::vector<Variable>&, Generator*) -> Variable
+            .function = [v = std::move(var)](std::vector<Variable>&, Generator*) -> Variable
             {
-                return var;
+                return v;
             },
         }
     );
 }
 
-bool UTTE::Generator::setVariable(const char* name, const UTTE::Variable& variable) noexcept
+bool UTTE::Generator::setVariable(const utte_string& name, UTTE::Variable variable) noexcept
 {
-    return setFunction(name, [variable](std::vector<Variable>&, Generator*) -> Variable
+    return setFunction(name, [v = std::move(variable)](std::vector<Variable>&, Generator*) -> Variable
     {
-        return variable;
+        return v;
     });
 }
 
-bool UTTE::Generator::setFunction(const char* name, const std::function<Func>& event) noexcept
+bool UTTE::Generator::setFunction(const utte_string& name, std::function<Func> event) noexcept
 {
-    const auto f = functions.find(utte_string{ name });
-    if (f == functions.end())
+    if (!event)
         return false;
 
-    // Registry elements are const to protect the hash key (the name); the callback is not part of the key, so
-    // mutating it through a const_cast keeps the container's invariants intact
-    const_cast<Function&>(*f).function = event;
-    return true;
+    for (auto g = this; g != nullptr; g = g->parent)
+    {
+        const auto f = g->functions.find(name);
+        if (f != g->functions.end())
+        {
+            f->second.function = std::move(event);
+            return true;
+        }
+    }
+    return false;
 }
 
 UTTE::Function& UTTE::Generator::pushFunction(const UTTE::Function& f) noexcept
 {
-    // On a name collision insert() keeps the existing entry, which preserves the old lookup semantics: with the
-    // vector registry a duplicate push appended an entry that findFunction (first match wins) could never reach
-    const auto [it, bInserted] = functions.insert(f);
-    auto& stored = const_cast<Function&>(*it); // Safe: only non-key members are ever mutated through this reference
+    return pushFunction(Function(f));
+}
+
+UTTE::Function& UTTE::Generator::pushFunction(UTTE::Function&& f) noexcept
+{
+    const auto [it, bInserted] = functions.try_emplace(f.name);
+    auto& stored = it->second;
     if (bInserted)
-        stored._internalOwner = this;
+        stored = std::move(f);
+    else
+        stored.function = std::move(f.function);
+
+    // The key is authoritative; keep the informational copy in step with it
+    stored.name = it->first;
+    stored._internalOwner = this;
     return stored;
 }
 
 bool UTTE::Generator::renameFunction(UTTE::Function& f, const utte_string& newName) noexcept
 {
-    if (f.name == newName)
-        return true;
-
-    const auto it = functions.find(f.name);
-    // The entry must be this registry's own element (not a copy of it or another generator's function), and the new
-    // name must be free
-    if (it == functions.end() || &*it != &f || functions.find(newName) != functions.end())
+    // Locate the entry by address rather than by f.name: the name member is informational and may have been
+    // overwritten, while the key is what the registry actually uses. Renaming is rare, so the scan is fine
+    auto it = functions.begin();
+    while (it != functions.end() && &it->second != &f)
+        ++it;
+    if (it == functions.end())
         return false;
 
-    // The name is the hash key, so it cannot be mutated in place: extract the node, rename it and re-insert. A node
-    // extraction/insertion never copies or moves the element itself, so its address — and therefore every existing
-    // reference or C API handle to it — stays valid.
+    if (it->first == newName)
+        return true;
+
+    if (isSpecialFunctionName(it->first) || isSpecialFunctionName(newName) || functions.find(newName) != functions.end())
+        return false;
+
+    // Extracting and re-inserting the node never copies or moves the Function itself, so its address — and therefore
+    // every existing reference or C API handle to it — stays valid.
     auto node = functions.extract(it);
-    node.value().name = newName;
+    node.key() = newName;
+    node.mapped().name = newName;
     functions.insert(std::move(node));
     return true;
 }
 
-UTTE::ParseResult UTTE::Generator::parse() noexcept
-{
-    for (size_t i = data.find("{{"); i != utte_string::npos; i = data.find("{{", i))
-    {
-        ++i;
-        ParseResultStatus status = parseFunction(*this, i, true).status;
-        if (status != UTTE_PARSE_STATUS_SUCCESS)
-            return ParseResult{ .status = status, .result = &data };
-    }
-    return ParseResult{ .status = UTTE_PARSE_STATUS_SUCCESS, .result = &data };
-}
-
 UTTE::FunctionRegistry& UTTE::Generator::getFunctionsRegistry() noexcept
 {
-    return functions;
+    return root().functions;
 }
-
 
 utte_string UTTE::Generator::encodePointer(const std::intptr_t value) noexcept
 {
@@ -184,16 +297,32 @@ std::intptr_t UTTE::Generator::decodePointer(const utte_string& value) noexcept
     return out;
 }
 
+UTTE::Generator::CollectionPools& UTTE::Generator::rootPools() noexcept
+{
+    auto& r = root();
+    if (r.pools == nullptr)
+        r.pools = std::make_unique<CollectionPools>();
+    return *r.pools;
+}
+
 std::vector<utte_string>& UTTE::Generator::requestArrayWithGC() noexcept
 {
-    internalVectorsForList.emplace_back();
-    return internalVectorsForList.back();
+    return rootPools().arrays.emplace_back();
 }
 
 utte_map<utte_string, utte_string>& UTTE::Generator::requestMapWithGC() noexcept
 {
-    internalMapsForDict.emplace_back();
-    return internalMapsForDict.back();
+    return rootPools().maps.emplace_back();
+}
+
+std::vector<utte_string>& UTTE::Generator::requestTemporaryArray() noexcept
+{
+    return rootPools().temporaryArrays.emplace_back();
+}
+
+utte_map<utte_string, utte_string>& UTTE::Generator::requestTemporaryMap() noexcept
+{
+    return rootPools().temporaryMaps.emplace_back();
 }
 
 // The whitespace set that separates arguments inside an expression. '\r' is included so CRLF-authored templates
@@ -203,175 +332,266 @@ static bool isSeparator(const char c) noexcept
     return c == ' ' || c == '\t' || c == '\v' || c == '\n' || c == '\r';
 }
 
-UTTE::ParseResult UTTE::Generator::parseFunction(UTTE::Generator& generator, size_t& i, const bool bRoot) noexcept
+// True when an expression opens at data[i]: data[i] and data[i + 1] are "{{" and no third '{' follows. In a longer run
+// of braces the *last* pair opens and the braces before it are literal text, so "{{{ x }}" renders as "{" followed by
+// the value of x. The document scanner, the argument cutter and the special-function body capture all use this, so
+// they always agree on where expressions are.
+static bool opensAt(const utte_string& data, const size_t i) noexcept
 {
-    auto& data = generator.data;
+    return i + 1 < data.size() && data[i] == '{' && data[i + 1] == '{' && !(i + 2 < data.size() && data[i + 2] == '{');
+}
 
-    UTTE::ParseResult result{}; // The result to return
-    const size_t begin = i; // Get the initial position of i. This is needed so that we can split the strings correctly
+// True when data[i] and data[i + 1] are "}}". Closers match leftmost: in "}}}" the first two braces close and the third
+// is literal text, which mirrors the opener rule so "{{{ x }}}" renders as "{" + x + "}".
+static bool closesAt(const utte_string& data, const size_t i) noexcept
+{
+    return i + 1 < data.size() && data[i] == '}' && data[i + 1] == '}';
+}
 
-    size_t beginCut = begin;
-    bool bWasSpace = true;
-    std::vector<Variable> args;
-
-    for (; i < data.size(); i++)
+// The index of the first expression opener at or after `from`, or npos
+static size_t findOpener(const utte_string& data, size_t from) noexcept
+{
+    while ((from = data.find("{{", from)) != utte_string::npos)
     {
-        // The previous character (data[i - 1]) is only ever read behind the index guards below, so a frame entered
-        // at i == 0 cannot read out of bounds
-        const auto& it = data[i];
-
-        // Start function
-        if (i >= 1 && it == '{' && data[i - 1] == '{')
-        {
-            // This is because we will be at the second bracket, but we want the first one
-            const size_t locationBeforeAppend = i - 1;
-
-            // Increment i to exit the brackets, otherwise we will be in an endless loop
-            ++i;
-            // if "i" is equal to the size of our string terminate since we have a malformed statement with no termination
-            if (i == data.size())
-                return { .status = UTTE_PARSE_STATUS_EXPECTED_TERMINATION };
-
-            // Recursively parse the function
-            auto res = parseFunction(generator, i, false);
-            // Propagate a failure from the nested expression. This must test the *nested* call's status (res), not
-            // this frame's still-default result, otherwise errors from inner expressions are silently swallowed.
-            if (res.status != UTTE_PARSE_STATUS_SUCCESS)
-                return res;
-
-            // Replace all data, previously occupied by a function expression. Add 1 to also remove the last bracket
-            // since we are doing "look back" iteration, and we haven't updated the index in the previous recursive call
-            data.replace(locationBeforeAppend, i - locationBeforeAppend + 1, bRoot ? res._internalBuffer.value : "");
-
-            // A comment will produce an empty result, which we don't want. In general, we do accept empty results, just
-            // not ones generated by comments. The root frame is a document scanner, not a function call, so it never
-            // collects arguments — for a large document that used to duplicate every word and every expression result
-            // into a vector that nothing legitimately read
-            if (!bRoot && !res._internalBuffer._internalBoolComment)
-                args.push_back(res._internalBuffer);
-
-            // This is done so that we don't break special functions. It's also more performant :)
-            i = bRoot ? locationBeforeAppend + res._internalBuffer.value.length() : locationBeforeAppend;
-
-            // After splicing out the nested expression, i points at the first character that followed it. The loop's
-            // ++i is about to step over data[i], so decide where the next argument begins based on data[i] itself
-            // (not data[i + 1] — that off-by-one is what used to glue a stray leading space onto the next argument,
-            // e.g. the key "b" arriving as " b" and never matching a map entry):
-            //  - no leftover char        -> nothing pending.
-            //  - leftover is whitespace  -> it's a separator; skip it, next argument starts at i + 1.
-            //  - leftover is a real char -> it's the first character of the next argument; keep it (beginCut = i).
-            if (i >= data.size())
-            {
-                bWasSpace = true;
-                beginCut = i;
-            }
-            else if (isSeparator(data[i]))
-            {
-                bWasSpace = true;
-                beginCut = i + 1;
-            }
-            else
-            {
-                bWasSpace = false;
-                beginCut = i;
-            }
-            continue;
-        } // End function
-
-        // Everything below implements the inside of a function expression: argument cutting, the `}}` terminator and
-        // the special-function body capture. The root frame is plain document text, so none of it applies there — a
-        // stray "}}" in top-level text is literal output (it used to invoke whatever function the previously collected
-        // args[0] happened to name and could abort the whole parse), and a bare word like "raw" after a comment must
-        // not trigger special body capture that swallows the rest of the document
-        if (bRoot)
-            continue;
-
-        if (i >= 2 && it == '}' && data[i - 1] == '}')
-        {
-            // In case a string is like this: {{ func arg1 arg2}} instead of {{ func arg1 arg2 }} we do a final cut
-            if (!isSeparator(data[i - 2]))
-                args.push_back({ .value = data.substr(beginCut, i - 1 - beginCut), .type = UTTE_VARIABLE_TYPE_HINT_NORMAL });
-
-            // If it's an empty string return an empty result. If not find the correct function and call it.
-            if (!args.empty())
-            {
-                if (const Function* f = generator.findFunction(args[0].value))
-                {
-                    result._internalBuffer = f->function(args, &generator);
-                    result.status = result._internalBuffer.status;
-                    return result;
-                }
-            }
-            return result;
-        } // Argument and most of the string cutting behaviour here
-
-        if (!((i + 1) < data.size() && it == '}' && data[i + 1] == '}')
-            && (isSeparator(it) || ((i + 1) < data.size() && it == '{' && data[i + 1] == '{') || (i + 1) == data.size()))
-        {
-            if (bWasSpace)
-                ++beginCut;
-            else
-            {
-                args.push_back({ .value = data.substr(beginCut, i - beginCut), .type = UTTE_VARIABLE_TYPE_HINT_NORMAL });
-                if (args.size() == 1)
-                {
-                    // Matched a special function
-                    if (const Function* special = generator.findSpecialFunction(args[0].value))
-                    {
-                        // Go up by 1 index so that we don't start from the " "
-                        i = (i + 1) == data.size() ? i : i + 1;
-                        size_t depth = 0; // Expression depth level
-                        const size_t initialPos = i;
-                        bool bTerminated = false;
-                        for (; i < data.size(); i++)
-                        {
-                            if (data[i] == '{' && data[i - 1] == '{')
-                            {
-                                // Count the pair and step past it, mirroring the ++i on the closing side. Without the
-                                // skip, overlapping matches count a run like "{{{" as depth 2 (pairs at 0-1 and 1-2),
-                                // and the body capture then eats the rest of the document looking for closers that
-                                // don't exist
-                                ++depth;
-                                ++i;
-                            }
-                            else if (data[i] == '}' && data[i - 1] == '}')
-                            {
-                                if (depth == 0)
-                                {
-                                    bTerminated = true;
-                                    break;
-                                }
-                                --depth;
-                                ++i;
-                            }
-                        }
-                        // Reaching EOF without a closing "}}" used to fall through and silently truncate the last
-                        // character of the document; report it like any other unterminated expression
-                        if (!bTerminated)
-                            return { .status = UTTE_PARSE_STATUS_EXPECTED_TERMINATION };
-                        args.push_back({ .value = data.substr(initialPos, i - initialPos - 1), .type = UTTE_VARIABLE_TYPE_HINT_NORMAL });
-                        result._internalBuffer = special->function(args, &generator);
-                        result.status = result._internalBuffer.status;
-
-                        return result;
-                    }
-                }
-            }
-            bWasSpace = true;
-            beginCut = (i + 1) < data.size() ? i + 1 : i;
-        }
-        else
-            bWasSpace = false;
+        if (opensAt(data, from))
+            return from;
+        ++from;
     }
+    return utte_string::npos;
+}
+
+static bool isOnlySeparators(const utte_string& data, const size_t begin, const size_t end) noexcept
+{
+    for (size_t i = begin; i < end; i++)
+        if (!isSeparator(data[i]))
+            return false;
+    return true;
+}
+
+UTTE::ParseResult UTTE::Generator::parse() noexcept
+{
+    // A top-level parse of the root starts a new document: the previous one's {{ list }} / {{ dict }} collections
+    // can no longer be referenced by anything the template produced, so release them
+    if (parent == nullptr && depth == 0 && pools != nullptr)
+    {
+        pools->temporaryArrays.clear();
+        pools->temporaryMaps.clear();
+    }
+
+    output.clear();
+    const DepthGuard guard(*this);
+    if (!guard)
+        return ParseResult{ .status = UTTE_PARSE_STATUS_DEPTH_EXCEEDED, .result = &output };
+
+    output.reserve(data.size());
+
+    // Tracks whether the document is a single expression padded by whitespace, see ParseResult::_internalBuffer
+    size_t expressionCount = 0;
+    bool bOnlyWhitespaceText = true;
+    Variable sole{};
+
+    size_t copyFrom = 0;
+    for (size_t begin = findOpener(data, 0); begin != utte_string::npos; begin = findOpener(data, copyFrom))
+    {
+        // Plain text before the expression is copied verbatim; top-level text is never interpreted, so a stray "}}"
+        // in it is literal output
+        output.append(data, copyFrom, begin - copyFrom);
+        bOnlyWhitespaceText = bOnlyWhitespaceText && isOnlySeparators(data, copyFrom, begin);
+
+        size_t end = begin + 2;
+        auto res = parseFunction(*this, end);
+        if (res.status != UTTE_PARSE_STATUS_SUCCESS)
+            return ParseResult{ .status = res.status, .result = &output };
+
+        auto& value = res._internalBuffer;
+        if (!value._internalBoolComment)
+        {
+            // An array/map is an encoded address with no text form, so it renders as nothing rather than as raw bytes
+            if (value.type != UTTE_VARIABLE_TYPE_HINT_ARRAY && value.type != UTTE_VARIABLE_TYPE_HINT_MAP)
+                output += value.value;
+
+            if (++expressionCount == 1 && value.type != UTTE_VARIABLE_TYPE_HINT_NORMAL)
+                sole = std::move(value);
+        }
+        // Output is never re-scanned: scanning resumes in the template, right after the expression
+        copyFrom = end;
+    }
+    output.append(data, copyFrom, utte_string::npos);
+    bOnlyWhitespaceText = bOnlyWhitespaceText && isOnlySeparators(data, copyFrom, data.size());
+
+    ParseResult result{ .status = UTTE_PARSE_STATUS_SUCCESS, .result = &output };
+    if (expressionCount == 1 && sole.type != UTTE_VARIABLE_TYPE_HINT_NORMAL && bOnlyWhitespaceText)
+        result._internalBuffer = std::move(sole);
     return result;
 }
 
-UTTE::Variable UTTE::Generator::makeArray(const std::vector<utte_string>& arr) noexcept
+UTTE::ParseResult UTTE::Generator::invoke(Generator& generator, const Function* f, std::vector<Variable>& args) noexcept
+{
+    ParseResult result{};
+    // An empty callback would throw std::bad_function_call out of this noexcept parser; treat it as unregistered
+    if (f == nullptr || !f->function)
+    {
+        if (generator.isStrict())
+            result.status = UTTE_PARSE_STATUS_UNKNOWN_FUNCTION;
+        return result;
+    }
+
+    result._internalBuffer = f->function(args, &generator);
+    result.status = result._internalBuffer.status;
+    return result;
+}
+
+UTTE::ParseResult UTTE::Generator::captureSpecialBody(Generator& generator, const Function& special, std::vector<Variable>& args, const size_t bodyStart, size_t& i) noexcept
+{
+    const auto& data = generator.data;
+
+    // The body is everything up to the "}}" that closes this expression, taken verbatim: nested expressions are
+    // counted to find that closer but are not evaluated
+    size_t nesting = 0;
+    for (size_t j = bodyStart; j < data.size(); j++)
+    {
+        if (opensAt(data, j))
+        {
+            ++nesting;
+            ++j; // Step past the pair
+        }
+        else if (closesAt(data, j))
+        {
+            if (nesting == 0)
+            {
+                args.push_back({ .value = data.substr(bodyStart, j - bodyStart), .type = UTTE_VARIABLE_TYPE_HINT_NORMAL });
+                i = j + 2;
+                return invoke(generator, &special, args);
+            }
+            --nesting;
+            ++j; // Step past the pair, so "}}}" is not counted as two overlapping closers
+        }
+    }
+    return ParseResult{ .status = UTTE_PARSE_STATUS_EXPECTED_TERMINATION };
+}
+
+UTTE::ParseResult UTTE::Generator::parseFunction(UTTE::Generator& generator, size_t& i) noexcept
+{
+    const DepthGuard guard(generator);
+    if (!guard)
+        return ParseResult{ .status = UTTE_PARSE_STATUS_DEPTH_EXCEEDED };
+
+    const auto& data = generator.data;
+    std::vector<Variable> args;
+
+    // The argument currently being cut is `carry` followed by data[tokenBegin, i). `carry` holds the part of the same
+    // argument that came before a comment: a comment removes itself from the argument it sits in, so
+    // "a{{ comment x }}b" is the single argument "ab", exactly as if the comment were not there
+    size_t tokenBegin = utte_string::npos;
+    utte_string carry;
+    bool bCarry = false;
+
+    const auto hasPending = [&]() -> bool
+    {
+        return bCarry || tokenBegin != utte_string::npos;
+    };
+    const auto takePending = [&](const size_t end) -> utte_string
+    {
+        utte_string token = std::move(carry);
+        if (tokenBegin != utte_string::npos)
+            token.append(data, tokenBegin, end - tokenBegin);
+        carry = utte_string{};
+        bCarry = false;
+        tokenBegin = utte_string::npos;
+        return token;
+    };
+    const auto flush = [&](const size_t end) -> void
+    {
+        if (hasPending())
+            args.push_back({ .value = takePending(end), .type = UTTE_VARIABLE_TYPE_HINT_NORMAL });
+    };
+
+    while (i < data.size())
+    {
+        if (closesAt(data, i))
+        {
+            // Whatever is pending is the last argument: {{ f a}} works like {{ f a }}
+            flush(i);
+            i += 2;
+
+            // An empty expression ({{ }}) renders as nothing
+            if (args.empty())
+                return ParseResult{};
+            return invoke(generator, generator.findFunction(args[0].value), args);
+        }
+
+        if (opensAt(data, i))
+        {
+            // A special function's name glued to "{{" ({{ raw{{ x }} }}): there is no separator to consume, so the
+            // body starts at the brace
+            if (args.empty() && hasPending())
+            {
+                auto name = takePending(i);
+                if (const Function* special = generator.findSpecialFunction(name))
+                {
+                    args.push_back({ .value = std::move(name), .type = UTTE_VARIABLE_TYPE_HINT_NORMAL });
+                    return captureSpecialBody(generator, *special, args, i, i);
+                }
+                // Not special: put the name back so it is handled like any other pending text
+                carry = std::move(name);
+                bCarry = true;
+            }
+
+            const size_t expressionBegin = i;
+            i += 2;
+            auto res = parseFunction(generator, i);
+            if (res.status != UTTE_PARSE_STATUS_SUCCESS)
+                return res;
+
+            if (res._internalBuffer._internalBoolComment)
+            {
+                // Keep the text before the comment pending, so text right after it continues the same argument
+                if (tokenBegin != utte_string::npos)
+                {
+                    carry.append(data, tokenBegin, expressionBegin - tokenBegin);
+                    bCarry = true;
+                    tokenBegin = utte_string::npos;
+                }
+                continue;
+            }
+
+            // Text glued before a nested expression is an argument of its own, as is text glued after it:
+            // {{ f a{{ x }}b }} has the arguments a, x and b
+            flush(expressionBegin);
+            args.push_back(std::move(res._internalBuffer));
+            continue;
+        }
+
+        if (isSeparator(data[i]))
+        {
+            // Runs of separators collapse: only the first one after an argument ends it
+            if (hasPending())
+            {
+                flush(i);
+                // A special function's name: consume exactly this one separator, the body is everything after it
+                if (args.size() == 1)
+                    if (const Function* special = generator.findSpecialFunction(args[0].value))
+                        return captureSpecialBody(generator, *special, args, i + 1, i);
+            }
+            ++i;
+            continue;
+        }
+
+        if (tokenBegin == utte_string::npos)
+            tokenBegin = i;
+        ++i;
+    }
+
+    // A function frame only returns through its "}}". Running out of data means the expression was never closed
+    return ParseResult{ .status = UTTE_PARSE_STATUS_EXPECTED_TERMINATION };
+}
+
+UTTE::Variable UTTE::Generator::makeArray(std::vector<utte_string>& arr) noexcept
 {
     return { .value = encodePointer(reinterpret_cast<std::intptr_t>(&arr)), .type = UTTE_VARIABLE_TYPE_HINT_ARRAY };
 }
 
-UTTE::Variable UTTE::Generator::makeMap(const utte_map<utte_string, utte_string>& map) noexcept
+UTTE::Variable UTTE::Generator::makeMap(utte_map<utte_string, utte_string>& map) noexcept
 {
     return { .value = encodePointer(reinterpret_cast<std::intptr_t>(&map)), .type = UTTE_VARIABLE_TYPE_HINT_MAP };
 }
