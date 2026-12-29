@@ -1,6 +1,50 @@
 #include "CoreFuncs.hpp"
 #include "Generator.hpp"
+#include <cstdint>
+#include <limits>
+#include <utility>
 
+UTTE::Variable UTTE::CoreFuncs::evaluateBranch(UTTE::Generator* generator, const UTTE::Variable& branch) noexcept
+{
+    if (branch.type != UTTE_VARIABLE_TYPE_HINT_FUNCTION)
+        return { .value = branch.value, .type = branch.type };
+    return renderBranchBody(generator, branch.value);
+}
+
+UTTE::Variable UTTE::CoreFuncs::evaluateBranch(UTTE::Generator* generator, UTTE::Variable&& branch) noexcept
+{
+    if (branch.type != UTTE_VARIABLE_TYPE_HINT_FUNCTION)
+        return { .value = std::move(branch.value), .type = branch.type };
+    return renderBranchBody(generator, branch.value);
+}
+
+UTTE::Variable UTTE::CoreFuncs::renderBranchBody(UTTE::Generator* generator, const utte_string& body) noexcept
+{
+    // A child scope resolves names through the caller's chain instead of copying the registry, and allocates any
+    // list/dict in the root, so a typed value returned from the body stays valid after `gen` is destroyed
+    UTTE::Generator gen(generator);
+    gen.loadFromString(body);
+
+    auto result = gen.parse();
+    if (result.status != UTTE_PARSE_STATUS_SUCCESS)
+        return UTTE_ERROR(result.status);
+
+    // A body that is exactly one array/map/function expression: pass the typed value through. Its rendered text would
+    // carry the body's whitespace padding, which corrupts an encoded handle and drops the type hint
+    if (result._internalBuffer.type != UTTE_VARIABLE_TYPE_HINT_NORMAL)
+        return std::move(result._internalBuffer);
+
+    // The output is the generator's own buffer, which dies with `gen`, so it can be moved out
+    return { .value = std::move(gen.output), .type = UTTE_VARIABLE_TYPE_HINT_NORMAL };
+}
+
+// Boolean operands (if/cond tests and the arguments of !, && and ||) must be already-evaluated plain strings. A
+// deferred {{ func ... }} body is never evaluated as a condition, and an array/map is an encoded address whose bytes
+// would make its truthiness depend on where it happens to be allocated
+static bool isBooleanOperand(const UTTE::Variable& variable) noexcept
+{
+    return variable.type == UTTE_VARIABLE_TYPE_HINT_NORMAL;
+}
 
 UTTE::Variable UTTE::CoreFuncs::funcIf(std::vector<Variable>& args, UTTE::Generator* generator) noexcept
 {
@@ -9,62 +53,72 @@ UTTE::Variable UTTE::CoreFuncs::funcIf(std::vector<Variable>& args, UTTE::Genera
     if (args.size() != 3 && args.size() != 4)
         return UTTE_ERROR(UTTE_PARSE_STATUS_OUT_OF_BOUNDS);
 
-    // The condition is expected to arrive as an already-evaluated value. A deferred body ({{ func ... }} → FUNCTION
-    // type) is intentionally NOT evaluated here: getBooleanV runs on the raw body text, which almost always reads as
-    // true. Write the condition as a normal expression (e.g. {{ == a b }}) so the parser evaluates it while cutting
-    // the arguments.
-    const uint8_t index = getBooleanV(args[1].value) ? 2 : 3;
+    // Write the condition as a normal expression (e.g. {{ == a b }}) so the parser evaluates it while cutting the
+    // arguments
+    if (!isBooleanOperand(args[1]))
+        return UTTE_ERROR(UTTE_PARSE_STATUS_INVALID_TYPE);
+
+    const size_t index = getBooleanV(args[1].value) ? 2 : 3;
 
     // The branch we selected is the missing fallback: return an empty value instead of erroring out.
     if (index >= args.size())
         return { .value = "", .type = UTTE_VARIABLE_TYPE_HINT_NORMAL };
 
-    // A branch may be given either as a deferred body ({{ func ... }} → FUNCTION, evaluated lazily below so the
-    // untaken branch is never rendered) or as a plain, already-evaluated value (any other type — the parser rendered
-    // it eagerly while cutting the arguments, e.g. a bare {{ additional_cdn_hosts }}). Only the *selected* branch is
-    // ever inspected, so an eager value in the untaken branch never matters. For an already-evaluated selected branch
-    // the work is done: hand the value straight back rather than rejecting it as the wrong type. This is why `if`
-    // (unlike switch/cond, whose value/branch pairing is distinguished purely by type) tolerates NORMAL branches.
-    if (args[index].type != UTTE_VARIABLE_TYPE_HINT_FUNCTION)
-        return { .value = args[index].value, .type = args[index].type };
-
-    Generator gen(generator);
-
-    gen.loadFromString(args[index].value);
-    const auto result = gen.parse();
-    if (result.status != UTTE_PARSE_STATUS_SUCCESS)
-        return UTTE_ERROR(result.status);
-
-    return { .value = *result.result, .type = result._internalBuffer.type };
+    return evaluateBranch(generator, std::move(args[index]));
 }
 
 // Parses a non-negative decimal index. Returns false (so callers can raise an error) for an empty string or any
-// non-digit character, instead of the old std::istringstream, which was both slow and silently yielded 0/garbage on
-// malformed input. A single decimal pass keeps this off the stream-parsing path.
-//
-// Overflow is intentionally not checked: a digit string long enough to wrap size_t is not a meaningful index for any
-// real collection, and the wrapped value is treated like any other index — it still gets bounds-checked against the
-// collection afterwards, so at worst an absurd index resolves to an in-range element instead of erroring.
+// non-digit character. A value too large for size_t saturates to SIZE_MAX, which no collection can hold, so it is
+// reported as out of bounds instead of wrapping around to an index that happens to be in range.
 static bool parseIndex(const utte_string& str, size_t& out) noexcept
 {
     if (str.empty())
         return false;
 
+    constexpr size_t max = std::numeric_limits<size_t>::max();
     size_t value = 0;
     for (const char c : str)
     {
         if (c < '0' || c > '9')
             return false;
-        value = value * 10 + static_cast<size_t>(c - '0');
+
+        const auto digit = static_cast<size_t>(c - '0');
+        value = value > (max - digit) / 10 ? max : value * 10 + digit;
     }
     out = value;
     return true;
+}
+
+// The byte length of the UTF-8 sequence starting at str[pos]. A malformed or truncated sequence counts as a single
+// byte, so indexing always makes progress and never splits a valid character
+static size_t utf8SequenceLength(const utte_string& str, const size_t pos) noexcept
+{
+    const auto lead = static_cast<unsigned char>(str[pos]);
+    size_t length = 1;
+    if ((lead & 0xE0) == 0xC0)
+        length = 2;
+    else if ((lead & 0xF0) == 0xE0)
+        length = 3;
+    else if ((lead & 0xF8) == 0xF0)
+        length = 4;
+
+    if (pos + length > str.size())
+        return 1;
+    for (size_t i = 1; i < length; i++)
+        if ((static_cast<unsigned char>(str[pos + i]) & 0xC0) != 0x80)
+            return 1;
+    return length;
 }
 
 UTTE::Variable UTTE::CoreFuncs::funcAt(std::vector<Variable>& args, UTTE::Generator*) noexcept
 {
     if (args.size() != 3)
         return UTTE_ERROR(UTTE_PARSE_STATUS_OUT_OF_BOUNDS);
+
+    // Error convention: a key/index the collection does not contain is OUT_OF_BOUNDS, whatever the collection is. An
+    // unusable handle or a malformed index is INVALID_VALUE, and a deferred body is not indexable at all.
+    if (args[1].type == UTTE_VARIABLE_TYPE_HINT_FUNCTION)
+        return UTTE_ERROR(UTTE_PARSE_STATUS_INVALID_TYPE);
 
     if (args[1].type == UTTE_VARIABLE_TYPE_HINT_MAP)
     {
@@ -81,7 +135,7 @@ UTTE::Variable UTTE::CoreFuncs::funcAt(std::vector<Variable>& args, UTTE::Genera
         return UTTE_ERROR(UTTE_PARSE_STATUS_OUT_OF_BOUNDS);
     }
 
-    size_t index;
+    size_t index = 0;
     if (!parseIndex(args[2].value, index))
         return UTTE_ERROR(UTTE_PARSE_STATUS_INVALID_VALUE);
 
@@ -91,47 +145,46 @@ UTTE::Variable UTTE::CoreFuncs::funcAt(std::vector<Variable>& args, UTTE::Genera
         if (array == nullptr)
             return UTTE_ERROR(UTTE_PARSE_STATUS_INVALID_VALUE);
 
-        return (array->size() <= index) ? UTTE_ERROR(UTTE_PARSE_STATUS_INVALID_VALUE)
+        return (array->size() <= index) ? UTTE_ERROR(UTTE_PARSE_STATUS_OUT_OF_BOUNDS)
                                         : Variable{ .value = (*array)[index], .type = UTTE_VARIABLE_TYPE_HINT_NORMAL };
     }
 
-    return (args[1].value.length() <= index) ? Variable{ .value = "", .type = UTTE_VARIABLE_TYPE_HINT_NORMAL }
-                                             : Variable{ .value = (utte_string() + args[1].value[index]), .type = UTTE_VARIABLE_TYPE_HINT_NORMAL };
+    // A plain string is indexed by UTF-8 character, not by byte, so a multibyte character is never split in half
+    const auto& str = args[1].value;
+    size_t pos = 0;
+    for (size_t i = 0; i < index && pos < str.size(); i++)
+        pos += utf8SequenceLength(str, pos);
+
+    if (pos >= str.size())
+        return UTTE_ERROR(UTTE_PARSE_STATUS_OUT_OF_BOUNDS);
+    return { .value = str.substr(pos, utf8SequenceLength(str, pos)), .type = UTTE_VARIABLE_TYPE_HINT_NORMAL };
 }
 
-static UTTE::Variable parseBranch(UTTE::Generator& gen, const utte_string& body) noexcept
+// Shared by switch and cond. Arguments from `start` on are positional (test, branch) pairs, optionally followed by a
+// single fallback branch — an odd argument out at the end. switch compares each test against the subject; cond reads
+// each test as a boolean. A branch, like an `if` branch, is either a deferred {{ func ... }} body or an eagerly
+// evaluated value; see CoreFuncs::evaluateBranch.
+static UTTE::Variable evaluateBranchChain(std::vector<UTTE::Variable>& args, const size_t start, const UTTE::Variable* subject, UTTE::Generator* generator) noexcept
 {
-    gen.loadFromString(body);
-    const auto r = gen.parse();
-    if (r.status != UTTE_PARSE_STATUS_SUCCESS)
-        return UTTE_ERROR(r.status);
-    return { .value = *r.result, .type = UTTE_VARIABLE_TYPE_HINT_NORMAL };
-}
-
-// The branch bodies render in `gen`, a child generator that resolves names through the parent chain instead of copying
-// the whole registry. The child is constructed by the caller (funcSwitch/funcCond) because Generator's child
-// constructor is private and only CoreFuncs members are friends of Generator — a free function cannot build one.
-static UTTE::Variable evaluateBranchChain(const std::vector<UTTE::Variable>& args, const size_t start, const UTTE::Variable* switchValue, UTTE::Generator& gen) noexcept
-{
-    for (size_t i = start; i < args.size(); i++)
+    size_t i = start;
+    for (; (i + 1) < args.size(); i += 2)
     {
-        if ((i + 1) < args.size() && args[i].type == UTTE_VARIABLE_TYPE_HINT_NORMAL && args[i + 1].type == UTTE_VARIABLE_TYPE_HINT_FUNCTION)
-        {
-            // switch compares the case value against the subject; cond evaluates the test as a boolean. Like `if`,
-            // a cond test must be an already-evaluated (NORMAL) value — the (value, branch) pairing requires it, so a
-            // deferred {{ func ... }} test is never evaluated as a condition.
-            const bool matched = switchValue != nullptr ? (*switchValue == args[i]) : UTTE::CoreFuncs::getBooleanV(args[i].value);
-            if (matched)
-                return parseBranch(gen, args[i + 1].value);
-            ++i;
-        } // A trailing NORMAL after a consumed (value, function) pair: no fallback, so return an empty value.
-        else if ((i + 1) == args.size() && args[i].type == UTTE_VARIABLE_TYPE_HINT_NORMAL && args[i - 1].type == UTTE_VARIABLE_TYPE_HINT_FUNCTION)
-            return { .value = "", .type = UTTE_VARIABLE_TYPE_HINT_NORMAL };
-        else if ((i + 1) == args.size() && args[i].type == UTTE_VARIABLE_TYPE_HINT_FUNCTION) // Last argument is the fallback branch
-            return parseBranch(gen, args[i].value);
-        else // Last element is not a function, therefore return an invalid type
+        const auto& test = args[i];
+        // A test must be an already-evaluated value. A deferred {{ func ... }} in a test position is never evaluated
+        // as a condition, and silently comparing its raw text would hide the mistake. cond additionally reads its
+        // tests as booleans, which an array/map cannot be
+        if (test.type == UTTE_VARIABLE_TYPE_HINT_FUNCTION || (subject == nullptr && !isBooleanOperand(test)))
             return UTTE_ERROR(UTTE_PARSE_STATUS_INVALID_TYPE);
+
+        const bool bMatched = subject != nullptr ? (*subject == test) : UTTE::CoreFuncs::getBooleanV(test.value);
+        if (bMatched)
+            return UTTE::CoreFuncs::evaluateBranch(generator, std::move(args[i + 1]));
     }
+
+    // An odd argument out is the fallback branch
+    if (i < args.size())
+        return UTTE::CoreFuncs::evaluateBranch(generator, std::move(args[i]));
+
     // No case matched and no fallback branch was supplied: return an empty value.
     return { .value = "", .type = UTTE_VARIABLE_TYPE_HINT_NORMAL };
 }
@@ -141,11 +194,15 @@ UTTE::Variable UTTE::CoreFuncs::funcSwitch(std::vector<Variable>& args, UTTE::Ge
     if (args.size() < 2)
         return UTTE_ERROR(UTTE_PARSE_STATUS_OUT_OF_BOUNDS);
 
-    // Build the lightweight child generator here (CoreFuncs is a friend of Generator, so it may call the private child
-    // constructor) rather than deep-copying the parent.
-    Generator gen(generator);
-    // Cases start at index 2; each is compared against the subject at args[1].
-    return evaluateBranchChain(args, 2, &args[1], gen);
+    // The subject is compared against already-evaluated tests, so a deferred body cannot be one: it would only ever
+    // fall through to the fallback
+    if (args[1].type == UTTE_VARIABLE_TYPE_HINT_FUNCTION)
+        return UTTE_ERROR(UTTE_PARSE_STATUS_INVALID_TYPE);
+
+    // Cases start at index 2; each is compared against the subject at args[1]. The subject is copied because the
+    // matched branch is moved out of the same vector
+    const Variable subject = args[1];
+    return evaluateBranchChain(args, 2, &subject, generator);
 }
 
 UTTE::Variable UTTE::CoreFuncs::funcCond(std::vector<Variable>& args, UTTE::Generator* generator) noexcept
@@ -153,69 +210,92 @@ UTTE::Variable UTTE::CoreFuncs::funcCond(std::vector<Variable>& args, UTTE::Gene
     if (args.size() < 2)
         return UTTE_ERROR(UTTE_PARSE_STATUS_OUT_OF_BOUNDS);
 
-    // Build the lightweight child generator here (CoreFuncs is a friend of Generator, so it may call the private child
-    // constructor) rather than deep-copying the parent.
-    Generator gen(generator);
     // Tests start at index 1 and are evaluated as booleans (no subject value).
-    return evaluateBranchChain(args, 1, nullptr, gen);
+    return evaluateBranchChain(args, 1, nullptr, generator);
 }
 
 UTTE::Variable UTTE::CoreFuncs::funcFor(std::vector<Variable>& args, UTTE::Generator* generator) noexcept
 {
-    if (args.size() < 4 || args.size() > 5)
+    // 4 arguments iterate an array with one iterator, 5 iterate a map with a key and a value iterator
+    if (args.size() != 4 && args.size() != 5)
         return UTTE_ERROR(UTTE_PARSE_STATUS_OUT_OF_BOUNDS);
 
-    Variable result;
-    // This will interpret the body of the for loop. It resolves names through the parent chain, so its own registry
-    // only ever holds the loop's iterator variable(s) as an overlay.
+    const bool bMap = args.size() == 5;
+    const Variable& body = args.back();
+    const Variable& collection = args[args.size() - 2];
+
+    if (body.type != UTTE_VARIABLE_TYPE_HINT_FUNCTION)
+        return UTTE_ERROR(UTTE_PARSE_STATUS_INVALID_TYPE);
+    if (collection.type != (bMap ? UTTE_VARIABLE_TYPE_HINT_MAP : UTTE_VARIABLE_TYPE_HINT_ARRAY))
+        return UTTE_ERROR(UTTE_PARSE_STATUS_INVALID_TYPE);
+
+    // The iterator variables read the current element through these slots. They are declared before `gen` so they
+    // outlive it, and the iterator callbacks only ever run while the loop body is being rendered in `gen`. Each
+    // callback captures one reference, which fits std::function's inline storage, so an iteration only repoints a
+    // slot: no std::function is rebuilt and no element string is copied until a body actually reads the iterator.
+    const utte_string* currentKey = nullptr;
+    const utte_string* currentValue = nullptr;
+
+    // Renders the body. It resolves names through the parent chain, so its own registry only ever holds the loop's
+    // iterator variable(s) as an overlay. Parsing leaves the template intact, so the body is loaded once and rendered
+    // once per element
     Generator gen(generator);
-
-    // 4 is the magic number corresponding to the number of arguments needed for a "for" loop of an array
-    if (args.size() == 4)
+    gen.loadFromString(body.value);
+    gen.pushFunction({ .name = args[1].value, .function = [&currentKey](std::vector<Variable>&, Generator*) -> Variable
     {
-        if (args[3].type != UTTE_VARIABLE_TYPE_HINT_FUNCTION)
-            return UTTE_ERROR(UTTE_PARSE_STATUS_INVALID_TYPE);
-
-        std::vector<utte_string>* array = getArray(args[2]);
-        if (array == nullptr)
-            return UTTE_ERROR(UTTE_PARSE_STATUS_INVALID_VALUE);
-
-        auto& key = gen.pushVariable({ .value = "", .type = UTTE_VARIABLE_TYPE_HINT_NORMAL }, args[1].value);
-        for (auto& a : *array)
+        return { .value = *currentKey, .type = UTTE_VARIABLE_TYPE_HINT_NORMAL };
+    } });
+    if (bMap)
+    {
+        gen.pushFunction({ .name = args[2].value, .function = [&currentValue](std::vector<Variable>&, Generator*) -> Variable
         {
-            UTTE_VARIABLE_SET_NEW_VAL(key, a, a, UTTE_VARIABLE_TYPE_HINT_NORMAL);
-            gen.loadFromString(args[3].value);
+            return { .value = *currentValue, .type = UTTE_VARIABLE_TYPE_HINT_NORMAL };
+        } });
+    }
 
-            const auto r = gen.parse();
-            if (r.status != UTTE_PARSE_STATUS_SUCCESS)
-                return UTTE_ERROR(r.status);
-            result.value += *r.result;
-        }
-    } // 5 is the magic number corresponding to the number of arguments needed for a "for" loop of a map
-    else if (args.size() == 5)
+    Variable result{};
+    size_t remaining = 0;
+    const auto renderBody = [&]() -> ParseResultStatus
     {
-        // Maps are shifted by 1 position to account to the fact that we're dealing with 2 iterators
-        if (args[4].type != UTTE_VARIABLE_TYPE_HINT_FUNCTION)
-            return UTTE_ERROR(UTTE_PARSE_STATUS_INVALID_TYPE);
+        const auto r = gen.parse();
+        if (r.status != UTTE_PARSE_STATUS_SUCCESS)
+            return r.status;
 
-        utte_map<utte_string, utte_string>* map = getMap(args[3]);
+        // Size the result from the first iteration, so the remaining ones append without reallocating
+        if (result.value.empty())
+            result.value.reserve(r.result->size() * remaining);
+        result.value += *r.result;
+        --remaining;
+        return r.status;
+    };
+
+    if (bMap)
+    {
+        const auto* map = getMap(collection);
         if (map == nullptr)
             return UTTE_ERROR(UTTE_PARSE_STATUS_INVALID_VALUE);
 
-        // Push these variables then use the references to set new values in the loop. The registry is a node-based
-        // hash set, so references to its elements stay valid across later pushes — no reserve dance needed.
-        auto& key = gen.pushVariable({ .value = "", .type = UTTE_VARIABLE_TYPE_HINT_NORMAL }, args[1].value);
-        auto& val = gen.pushVariable({ .value = "", .type = UTTE_VARIABLE_TYPE_HINT_NORMAL }, args[2].value);
-        for (auto& a : *map)
+        remaining = map->size();
+        for (const auto& a : *map)
         {
-            UTTE_VARIABLE_SET_NEW_VAL(key, a, a.first, UTTE_VARIABLE_TYPE_HINT_NORMAL);
-            UTTE_VARIABLE_SET_NEW_VAL(val, a, a.second, UTTE_VARIABLE_TYPE_HINT_NORMAL);
+            currentKey = &a.first;
+            currentValue = &a.second;
+            if (const auto status = renderBody(); status != UTTE_PARSE_STATUS_SUCCESS)
+                return UTTE_ERROR(status);
+        }
+    }
+    else
+    {
+        const auto* array = getArray(collection);
+        if (array == nullptr)
+            return UTTE_ERROR(UTTE_PARSE_STATUS_INVALID_VALUE);
 
-            gen.loadFromString(args[4].value);
-            const auto r = gen.parse();
-            if (r.status != UTTE_PARSE_STATUS_SUCCESS)
-                return UTTE_ERROR(r.status);
-            result.value += *r.result;
+        remaining = array->size();
+        for (const auto& a : *array)
+        {
+            currentKey = &a;
+            if (const auto status = renderBody(); status != UTTE_PARSE_STATUS_SUCCESS)
+                return UTTE_ERROR(status);
         }
     }
     return result;
@@ -224,27 +304,20 @@ UTTE::Variable UTTE::CoreFuncs::funcFor(std::vector<Variable>& args, UTTE::Gener
 template<bool equal>
 static inline UTTE::Variable funcBooleanCompare(std::vector<UTTE::Variable>& args) noexcept
 {
-    UTTE::Variable result = { .value = "1", .type = UTTE_VARIABLE_TYPE_HINT_NORMAL };
     // Need the name plus at least two operands to compare; "{{ == a }}" is meaningless, so treat it as an error
     // (matching the arity requirement of the other n-ary boolean ops).
     if (args.size() < 3)
-    {
-        result.status = UTTE_PARSE_STATUS_OUT_OF_BOUNDS;
-        return result;
-    }
+        return UTTE_ERROR(UTTE_PARSE_STATUS_OUT_OF_BOUNDS);
 
-    const UTTE::Variable* variable = nullptr;
-    bool cond = false;
-
+    UTTE::Variable result = { .value = "1", .type = UTTE_VARIABLE_TYPE_HINT_NORMAL };
+    const UTTE::Variable& variable = args[1];
     for (size_t i = 2; i < args.size(); i++)
     {
-        if (i == 2)
-            variable = &args[1];
-
+        bool cond;
         if constexpr (equal)
-            cond = *variable != args[i];
+            cond = variable != args[i];
         else
-            cond = *variable == args[i];
+            cond = variable == args[i];
 
         if (cond)
         {
@@ -268,52 +341,42 @@ UTTE::Variable UTTE::CoreFuncs::funcBoolNotEqual(std::vector<Variable>& args, UT
 
 UTTE::Variable UTTE::CoreFuncs::funcBoolNot(std::vector<Variable>& args, UTTE::Generator*) noexcept
 {
-    if (args.size() < 2)
+    // Exactly one operand: extra ones used to be silently ignored
+    if (args.size() != 2)
+        return UTTE_ERROR(UTTE_PARSE_STATUS_OUT_OF_BOUNDS);
+    if (!isBooleanOperand(args[1]))
+        return UTTE_ERROR(UTTE_PARSE_STATUS_INVALID_TYPE);
+
+    return { .value = getBooleanV(args[1].value) ? "0" : "1", .type = UTTE_VARIABLE_TYPE_HINT_NORMAL };
+}
+
+// && and ||: the result is `shortCircuit` as soon as an operand reads as `shortCircuit`, otherwise the opposite. Every
+// operand is type-checked, even past the deciding one, so a malformed expression is reported regardless of the values
+template<bool shortCircuit>
+static UTTE::Variable funcBooleanFold(std::vector<UTTE::Variable>& args) noexcept
+{
+    if (args.size() < 3)
         return UTTE_ERROR(UTTE_PARSE_STATUS_OUT_OF_BOUNDS);
 
-    const char result[2]  = { static_cast<char>(!getBooleanV(args[1].value) + '0'), '\0' };
-    return { .value = result, .type = UTTE_VARIABLE_TYPE_HINT_NORMAL };
+    bool bResult = !shortCircuit;
+    for (size_t i = 1; i < args.size(); i++)
+    {
+        if (!isBooleanOperand(args[i]))
+            return UTTE_ERROR(UTTE_PARSE_STATUS_INVALID_TYPE);
+        if (UTTE::CoreFuncs::getBooleanV(args[i].value) == shortCircuit)
+            bResult = shortCircuit;
+    }
+    return { .value = bResult ? "1" : "0", .type = UTTE_VARIABLE_TYPE_HINT_NORMAL };
 }
 
 UTTE::Variable UTTE::CoreFuncs::funcBoolAnd(std::vector<Variable>& args, UTTE::Generator*) noexcept
 {
-    if (args.size() < 3)
-        return UTTE_ERROR(UTTE_PARSE_STATUS_OUT_OF_BOUNDS);
-
-    const Variable& comparator = args[1];
-    Variable result = { .value = "1", .type = UTTE_VARIABLE_TYPE_HINT_NORMAL };
-
-    for (size_t i = 2; i < args.size(); i++)
-    {
-        if (!(getBooleanV(comparator.value) && getBooleanV(args[i].value)))
-        {
-            result.value[0] = '0';
-            break;
-        }
-    }
-    return result;
+    return funcBooleanFold<false>(args);
 }
 
 UTTE::Variable UTTE::CoreFuncs::funcBoolOr(std::vector<Variable>& args, UTTE::Generator*) noexcept
 {
-    if (args.size() < 3)
-        return UTTE_ERROR(UTTE_PARSE_STATUS_OUT_OF_BOUNDS);
-
-    Variable& comparator = args[1];
-    Variable result = { .value = "1", .type = UTTE_VARIABLE_TYPE_HINT_NORMAL };
-    if (getBooleanV(comparator.value))
-        return result;
-
-    result.value[0] = '0';
-    for (size_t i = 2; i < args.size(); i++)
-    {
-        if (getBooleanV(args[i].value))
-        {
-            result.value[0] = '1';
-            break;
-        }
-    }
-    return result;
+    return funcBooleanFold<true>(args);
 }
 
 UTTE::Variable UTTE::CoreFuncs::funcFunc(std::vector<Variable>& args, UTTE::Generator*) noexcept
@@ -321,7 +384,7 @@ UTTE::Variable UTTE::CoreFuncs::funcFunc(std::vector<Variable>& args, UTTE::Gene
     if (args.size() > 1)
     {
         args[1].type = UTTE_VARIABLE_TYPE_HINT_FUNCTION;
-        return args[1];
+        return std::move(args[1]);
     }
     return Variable{ .value = "", .type = UTTE_VARIABLE_TYPE_HINT_FUNCTION };
 }
@@ -329,7 +392,7 @@ UTTE::Variable UTTE::CoreFuncs::funcFunc(std::vector<Variable>& args, UTTE::Gene
 UTTE::Variable UTTE::CoreFuncs::funcRaw(std::vector<Variable>& args, UTTE::Generator*) noexcept
 {
     // First argument will be the raw string. If no second value exists return empty
-    return args.size() > 1 ? args[1] : Variable{ .value = "", .type = UTTE_VARIABLE_TYPE_HINT_NORMAL };
+    return args.size() > 1 ? std::move(args[1]) : Variable{ .value = "", .type = UTTE_VARIABLE_TYPE_HINT_NORMAL };
 }
 
 UTTE::Variable UTTE::CoreFuncs::funcComment(std::vector<Variable>&, UTTE::Generator*) noexcept
@@ -338,24 +401,44 @@ UTTE::Variable UTTE::CoreFuncs::funcComment(std::vector<Variable>&, UTTE::Genera
     {
         .value = "",
         .type = UTTE_VARIABLE_TYPE_HINT_NORMAL,
+        .status = UTTE_PARSE_STATUS_SUCCESS,
         ._internalBoolComment = true,
     };
 }
 
 UTTE::Variable UTTE::CoreFuncs::funcList(std::vector<Variable>& args, UTTE::Generator* generator) noexcept
 {
-    auto& arr = generator->requestArrayWithGC();
+    // Allocated in the root generator, so a list built inside a branch or loop body outlives that body. It is released
+    // when the root starts its next top-level parse
+    auto& arr = generator->requestTemporaryArray();
+    if (args.size() > 1)
+        arr.reserve(args.size() - 1);
     for (size_t i = 1; i < args.size(); i++)
-        arr.push_back(args[i].value);
+        arr.push_back(std::move(args[i].value));
 
     return UTTE::Generator::makeArray(arr);
 }
 
 bool UTTE::CoreFuncs::getBooleanV(const utte_string& str) noexcept
 {
-    // str[0] is safe even for an empty string: since C++11, operator[](size()) is guaranteed to return a reference
-    // to a null character, so an empty value reads as false without a separate empty() check
-    return !(str[0] == 0 || str[0] == '0' || str == "false");
+    if (str.empty())
+        return false;
+    if (str.size() == 1)
+        return str[0] != '0';
+    if (str.size() != 5)
+        return true;
+
+    // Case-insensitive "false"
+    constexpr char falseString[] = "false";
+    for (size_t i = 0; i < 5; i++)
+    {
+        char c = str[i];
+        if (c >= 'A' && c <= 'Z')
+            c = static_cast<char>(c - 'A' + 'a');
+        if (c != falseString[i])
+            return true;
+    }
+    return false;
 }
 
 std::vector<utte_string>* UTTE::CoreFuncs::getArray(const UTTE::Variable& variable) noexcept
@@ -380,14 +463,16 @@ utte_map<utte_string, utte_string>* UTTE::CoreFuncs::getMap(const UTTE::Variable
 
 UTTE::Variable UTTE::CoreFuncs::funcDict(std::vector<Variable>& args, Generator* generator) noexcept
 {
-    auto& map = generator->requestMapWithGC();
+    // Allocated in the root generator, so a dict built inside a branch or loop body outlives that body. It is released
+    // when the root starts its next top-level parse
+    auto& map = generator->requestTemporaryMap();
     // Duplicate keys are intentionally ignored: insert() keeps the first occurrence, so {{ dict a 1 a 2 }} yields
     // { a: "1" }
-    for (size_t i = 1; i < args.size(); i++)
-        if ((i % 2) == 0)
-            map.insert({ args[i - 1].value, args[i].value });
+    for (size_t i = 2; i < args.size(); i += 2)
+        map.insert({ args[i - 1].value, args[i].value });
 
-    // This will only be called if we have odd arguments. The check is for even because the function name adds 1
+    // With an odd number of key/value arguments the last key has no value. The check is for even because the function
+    // name adds 1
     if (args.size() % 2 == 0)
         map.insert({ args.back().value, "" });
 

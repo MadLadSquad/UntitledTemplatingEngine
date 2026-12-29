@@ -4,6 +4,10 @@ on:
       - 'v*'
 name: Create Release
 
+# softprops/action-gh-release creates the release through the GITHUB_TOKEN, which is read-only by default
+permissions:
+  contents: write
+
 jobs:
   build:
     name: Create Release
@@ -13,12 +17,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           lfs: true
-          submodules: true
-      - name: Checkout submodules
-        shell: bash
-        run: |
-          git submodule sync --recursive
-          git -c "http.extraheader=$auth_header" -c protocol.version=2 submodule update --init --force --recursive --depth=1
+          submodules: recursive
       - name: Get tag
         shell: bash
         id: mod
@@ -28,20 +27,20 @@ jobs:
       - name: Create archive
         shell: bash
         run: |
+          set -euo pipefail
+          out="${{ steps.mod.outputs.out }}"
           rm -rf .git/
-          mkdir "${{ steps.mod.outputs.out }}" || exit
-          mv * ${{ steps.mod.outputs.out }}/ || echo "Errors in move"
-          mv .* "${{ steps.mod.outputs.out }}" || echo "Errors in move"
-
-          tar cfJ ${{ steps.mod.outputs.out }}.tar.xz ${{ steps.mod.outputs.out }} || echo "Might have failed"
+          mkdir "${out}"
+          shopt -s dotglob extglob
+          mv !("${out}") "${out}/"
+          tar cfJ "${out}.tar.xz" "${out}"
       - name: Create Release
         uses: softprops/action-gh-release@v3
         with:
           body: |
-            Check our discord for patch notes: https://discord.gg/4kyWu2Vu
+            Check our discord for patch notes: https://discord.gg/4wgH8ZE
             More on what is done this month can be found on the latest newsletter entry: https://madladsquad.com/#monthly-newsletter
           draft: false
           prerelease: false
           files: ${{ steps.mod.outputs.out }}.tar.xz
           generate_release_notes: false
-
